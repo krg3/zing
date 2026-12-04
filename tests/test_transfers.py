@@ -8,6 +8,7 @@ from unittest.mock import patch
 from lftp_backend import (
     LftpClient, RemoteEntry, Transfer, TransferQueue, parse_listing, parse_progress, parse_segments,
 )
+from transfer_log import TransferLog
 
 
 class ListingTests(unittest.TestCase):
@@ -154,6 +155,37 @@ class QueueTests(unittest.TestCase):
         self.assertIn("SHA-256", item.error)
         self.assertEqual(item.local.read_bytes(), b"modified")
         self.assertEqual(after.state, "Done")
+        self.assertEqual([record.verification for record in self.queue.log.entries], ["Mismatch", "Skipped"])
+
+    def test_log_keeps_completed_copies_after_queue_removal_and_restart(self):
+        db_path = self.local.parent / "state" / "transfers.sqlite3"
+        self.queue.close()
+        self.queue = TransferQueue(LftpClient(shutil.which("lftp")), db_path)
+        self.addCleanup(self.queue.close)
+        (self.remote / "read").write_bytes(b"download")
+        (self.local / "write").write_bytes(b"upload")
+        (self.local / "collision").touch()
+        (self.remote / "collision").touch()
+        self.add("read", verify_sha256=True)
+        self.add("write", upload=True)
+        self.add("collision")
+        self.run_queue()
+        self.queue.remove(0)
+        self.queue.remove(0)
+        self.queue.close()
+
+        log = TransferLog(db_path)
+        self.addCleanup(log.close)
+        self.assertFalse(log.storage_error)
+        self.assertEqual(
+            [(entry.name, entry.upload, entry.size, entry.verification) for entry in log.entries],
+            [("read", False, 8, "Verified"), ("write", True, 6, "Skipped")],
+        )
+        for entry in log.entries:
+            self.assertIsNotNone(entry.started.tzinfo)
+            self.assertLessEqual(entry.started, entry.ended)
+            self.assertGreater(entry.duration, 0)
+            self.assertAlmostEqual(entry.average_rate, entry.size / entry.duration)
 
     def test_unreadable_copy_reports_unverified_after_upload(self):
         (self.local / "upload").write_bytes(b"sent")

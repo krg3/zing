@@ -36,10 +36,17 @@ Select a file in the local pane to queue an upload, or select one in the server 
 | Enter in the queue | Show the selected transfer's paths, status, and any error |
 | F1 / ? | Show keyboard shortcuts |
 | F10 / q | Quit |
+| F12 / h | Open or close the transfer log |
 
 The queue is stored in memory for the current session. Transfers handle individual files, and remote browsing uses lftp's line-oriented listing, which requires names without line breaks. Downloads refuse to overwrite existing files. Uploads check for an existing destination before starting. Interrupting an active transfer can leave a partial file.
 
 The queue shows each file's percentage or transferred bytes when lftp has yet to report the file size. The **Net** indicator shows the current queue payload rate, including reads for SHA-256 verification. The shortcut guide wraps to fit the terminal width.
+
+## Transfer log
+
+Press **F12** to see completed uploads and downloads, newest first. Use the arrow keys or Page Up and Page Down to select a file and see its start time, end time, duration, size, average rate, and SHA-256 result. Timing and average rate cover the copy only. Press **Esc** or **F12** to return to the browser.
+
+The log survives queue removal and app restarts. On Linux it is stored at `${XDG_STATE_HOME:-~/.local/state}/zing/transfers.sqlite3`. On Windows it is stored at `%LOCALAPPDATA%\zing\transfers.sqlite3`.
 
 ## Search a directory
 

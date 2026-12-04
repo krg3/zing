@@ -9,6 +9,7 @@ import shutil
 import sys
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path, PureWindowsPath
 
 from lftp_backend import (
@@ -24,6 +25,7 @@ from lftp_backend import (
     parse_segments,
     validate_site,
 )
+from transfer_log import transfer_log_path
 
 
 @dataclass
@@ -101,12 +103,13 @@ HELP = (
     "F9 / Space         Run or pause the queue",
     "Enter (queue)      Show paths and transfer status",
     "F10 / q            Quit",
+    "F12 / h            Open the transfer log",
 )
 
 
 GUIDE = (
     "F1 Help", "F2 Connect", "F3/F4 Seg −/+", "Ins Queue", "F5 Rescan",
-    "F6 First", "F7 SHA-256", "F8 Remove", "F9 Run/Pause", "F10 Quit",
+    "F6 First", "F7 SHA-256", "F8 Remove", "F9 Run/Pause", "F10 Quit", "F12 Log",
 )
 
 
@@ -134,18 +137,20 @@ def format_bytes(count: float) -> str:
 class Zing:
     def __init__(
         self, screen, executable: str, local_path: Path, site: str | None,
-        verify_sha256: bool = False, segments: int = DEFAULT_SEGMENTS,
+        verify_sha256: bool = False, segments: int = DEFAULT_SEGMENTS, log_path: Path | None = None,
     ):
         self.screen = screen
         self.client = LftpClient(executable, site)
         self.local_path = local_path
         self.local = Pane()
         self.remote = Pane()
-        self.queue = TransferQueue(self.client)
+        self.queue = TransferQueue(self.client, log_path)
         self.verify_sha256 = verify_sha256
         self.segments = segments
         self.queue_cursor = 0
         self.queue_offset = 0
+        self.log_cursor = 0
+        self.log_offset = 0
         self.focus = 1
         self.search_editing = False
         self.status = "Press F2 to connect."
@@ -363,7 +368,9 @@ class Zing:
             pane.cursor = cursor
 
     def dialog_keys(self, key) -> bool:
-        if self.dialog in {"connect", "segments"}:
+        if self.dialog == "log":
+            self.log_keys(key)
+        elif self.dialog in {"connect", "segments"}:
             if key == "\x1b":
                 self.dialog = None
             elif key in ("\n", "\r", curses.KEY_ENTER):
@@ -392,6 +399,23 @@ class Zing:
         elif key != curses.KEY_RESIZE:
             self.dialog = None
         return True
+
+    def log_keys(self, key) -> None:
+        if key in (curses.KEY_F12, "\x1b", "h"):
+            self.dialog = None
+            return
+        page = self.log_list_height(self.screen.getmaxyx()[0])
+        count = len(self.queue.log.entries)
+        if key == curses.KEY_HOME:
+            self.log_cursor = count - 1
+        elif key == curses.KEY_END:
+            self.log_cursor = 0
+        else:
+            self.log_cursor += {
+                curses.KEY_UP: 1, curses.KEY_DOWN: -1,
+                curses.KEY_PPAGE: page, curses.KEY_NPAGE: -page,
+            }.get(key, 0)
+        self.log_cursor = max(0, min(self.log_cursor, count - 1))
 
     def search_keys(self, key, pane: Pane) -> bool:
         if key == "\x1b" and (self.search_editing or pane.query):
@@ -432,6 +456,10 @@ class Zing:
                 return False
         elif key in (curses.KEY_F1, "?"):
             self.dialog = "help"
+        elif key in (curses.KEY_F12, "h"):
+            self.dialog = "log"
+            self.log_cursor = max(0, len(self.queue.log.entries) - 1)
+            self.log_offset = 0
         elif key in (curses.KEY_F2, "c", "s"):
             self.dialog_input = ""
             self.dialog_error = ""
@@ -552,6 +580,59 @@ class Zing:
             style = self.accent if self.focus == 2 and index == self.queue_cursor else 0
             self.write(top + index - self.queue_offset + 1, 0, label, width, style)
 
+    @staticmethod
+    def log_list_height(rows: int) -> int:
+        return max(1, rows - 10)
+
+    def draw_log(self, rows: int, cols: int) -> None:
+        entries = self.queue.log.entries
+        self.header(0, 0, cols, f" Transfer log · {len(entries)} completed", True)
+        footer = " ↑↓ Select  PgUp/PgDn Page  Esc Back"
+        if self.queue.log.storage_error:
+            footer = " Log storage unavailable  ·  Esc Back"
+        self.write(rows - 1, 0, footer, cols - 1, curses.A_DIM)
+        if not entries:
+            self.write(2, 0, "  No completed transfers.", cols, curses.A_DIM)
+            return
+
+        self.write(1, 0, "  Direction  Verification  File", cols, curses.A_BOLD)
+        height = self.log_list_height(rows)
+        cursor = len(entries) - 1 - self.log_cursor
+        self.log_offset = viewport(cursor, self.log_offset, height, len(entries))
+        verifying = self.queue.active_record if self.queue.verifier is not None else None
+        for index in range(self.log_offset, min(len(entries), self.log_offset + height)):
+            record = entries[len(entries) - 1 - index]
+            direction = "Upload" if record.upload else "Download"
+            verification = "Verifying" if record is verifying else record.verification
+            label = f"  {direction:<9}  {verification:<12}  {record.name}"
+            style = self.accent if index == cursor else 0
+            self.write(index - self.log_offset + 2, 0, label, cols, style)
+
+        record = entries[self.log_cursor]
+        top = height + 2
+        start = record.started.astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+        end = record.ended.astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+        duration = (
+            f"{record.duration:.2f} s" if record.duration < 60
+            else str(timedelta(seconds=int(record.duration)))
+        )
+        if record.size is None:
+            size = "Unknown"
+        elif record.size < 1024:
+            size = format_bytes(record.size)
+        else:
+            size = f"{format_bytes(record.size)} ({record.size:,} B)"
+        average = record.average_rate
+        rate = f"{format_bytes(average)}/s" if average is not None else "Unavailable"
+        verification = "Verifying" if record is verifying else record.verification
+        self.header(top, 0, cols, f" {record.name}", False)
+        details = (
+            ("Start time", start), ("End time", end), ("Duration", duration), ("File size", size),
+            ("Average rate", rate), ("SHA-256", verification),
+        )
+        for row, (label, value) in enumerate(details, top + 1):
+            self.write(row, 0, f"  {label:<13} {value}", cols)
+
     def draw_dialog(self, rows: int, cols: int) -> None:
         width = min(76, cols - 2)
         if self.dialog == "connect":
@@ -591,6 +672,10 @@ class Zing:
             self.write(0, 0, "Resize to at least 48 × 13. Q quits.", cols - 1)
             if self.dialog == "quit":
                 self.write(1, 0, "Discard the queue? Y Quit   N Stay", cols - 1)
+            screen.refresh()
+            return
+        if self.dialog == "log":
+            self.draw_log(rows, cols)
             screen.refresh()
             return
 
@@ -669,7 +754,10 @@ def main() -> int:
         parser.error(str(error))
     try:
         curses.wrapper(
-            lambda screen: Zing(screen, executable, local_path, site, args.verify_sha256, args.segments).run()
+            lambda screen: Zing(
+                screen, executable, local_path, site, args.verify_sha256, args.segments,
+                log_path=transfer_log_path(),
+            ).run()
         )
     except KeyboardInterrupt:
         return 130

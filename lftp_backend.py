@@ -9,12 +9,15 @@ import sys
 import tempfile
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from io import BufferedReader
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
 from urllib.parse import quote as url_quote, unquote, urlsplit
 from urllib.request import url2pathname
+
+from transfer_log import TransferLog, TransferRecord
 
 
 DEFAULT_SEGMENTS = 2
@@ -390,13 +393,17 @@ class FileVerifier:
 
 
 class TransferQueue:
-    def __init__(self, client: LftpClient):
+    def __init__(self, client: LftpClient, log_path: Path | None = None):
         self.client = client
+        self.log = TransferLog(log_path)
         self.items: list[Transfer] = []
         self.running = False
         self.active: Transfer | None = None
         self.process: LftpProcess | None = None
         self.verifier: FileVerifier | None = None
+        self.copy_start: tuple[datetime, float] | None = None
+        self.upload_size: int | None = None
+        self.active_record: TransferRecord | None = None
         self.network_rate = 0.0
         self.rate_sample_time = monotonic()
         self.rate_sample_bytes = 0
@@ -472,6 +479,7 @@ class TransferQueue:
             if item.state == "Checking":
                 return self.start_upload(output)
             item.percent = 100
+            self.record_copy(item)
             if item.verify_sha256:
                 try:
                     self.verifier = FileVerifier(self.client, item)
@@ -490,10 +498,12 @@ class TransferQueue:
             return None
         self.active = item
         self.reset_rate()
-        item.state = "Checking" if item.upload else "Active"
         try:
-            command = LIST_DIRECTORY if item.upload else item.command
-            self.process = self.client.run(item.site, item.directory, command, monitor=not item.upload)
+            if item.upload:
+                item.state = "Checking"
+                self.process = self.client.run(item.site, item.directory, LIST_DIRECTORY)
+            else:
+                self.start_copy(item)
         except (OSError, ValueError) as error:
             return self.finish("Failed", str(error))
         return None
@@ -505,24 +515,56 @@ class TransferQueue:
             _, entries = parse_listing(listing)
             if any(entry.name == item.local.name for entry in entries):
                 raise ValueError("A remote entry with that name already exists.")
-            self.process = self.client.run(item.site, item.directory, item.command, monitor=True)
-            item.state = "Active"
-            self.reset_rate()
+            self.start_copy(item)
         except (OSError, ValueError) as error:
             return self.finish("Failed", str(error))
         return None
+
+    @staticmethod
+    def file_size(path: Path) -> int | None:
+        try:
+            return path.stat().st_size
+        except OSError:
+            return None
+
+    def start_copy(self, item: Transfer) -> None:
+        self.upload_size = self.file_size(item.local) if item.upload else None
+        command = item.command
+        self.copy_start = datetime.now(timezone.utc), monotonic()
+        self.process = self.client.run(item.site, item.directory, command, monitor=True)
+        item.state = "Active"
+        self.reset_rate()
+
+    def record_copy(self, item: Transfer) -> None:
+        assert self.copy_start is not None
+        started, start_tick = self.copy_start
+        ended = datetime.now(timezone.utc)
+        duration = monotonic() - start_tick
+        size = self.upload_size if item.upload else self.file_size(item.local)
+        self.active_record = TransferRecord(
+            item.local.name, item.upload, started, ended, duration, size,
+            "Unverified" if item.verify_sha256 else "Skipped",
+        )
+        self.log.append(self.active_record)
 
     def finish(self, state: str, error: str = "") -> Transfer:
         item = self.active
         assert item is not None
         item.state = state
         item.error = error
+        if self.active_record is not None and item.verify_sha256:
+            self.log.set_verification(self.active_record, state)
+        self.active_record = None
+        self.copy_start = None
         self.active = None
         self.reset_rate()
         return item
 
     def close(self) -> None:
-        if self.verifier is not None:
-            self.verifier.close()
-        if self.process is not None:
-            self.process.close()
+        try:
+            if self.verifier is not None:
+                self.verifier.close()
+            if self.process is not None:
+                self.process.close()
+        finally:
+            self.log.close()
