@@ -20,21 +20,36 @@ Select a file in the local pane to queue an upload, or select one in the server 
 | Shortcut | Action |
 | --- | --- |
 | Tab / Shift+Tab | Cycle focus between the local pane, server pane, and queue |
+| / or Ctrl+F | Start or edit a search in the focused file pane |
 | ↑ / ↓, Page Up / Page Down | Move the selection |
 | Enter / Backspace | Open the selected directory or go to its parent |
 | F2 / c | Connect to a server |
-| F5 / a | Add the selected file to the queue |
+| F3 / F4 | Decrease or increase the segment limit for new downloads |
+| s | Enter a segment limit directly |
+| Insert / a | Add the selected file to the queue |
+| F5 / Ctrl+R | Rescan the local pane and fetch a fresh server listing |
 | F6 / p | Move the selected pending transfer to the front |
 | + / - | Move the selected pending transfer earlier or later |
 | F7 / v | Toggle SHA-256 verification for newly queued transfers |
 | F8 / Delete | Remove the selected pending or finished queue entry |
 | F9 / Space | Run or pause the queue |
 | Enter in the queue | Show the selected transfer's paths, status, and any error |
-| Ctrl+R | Refresh both file panes |
 | F1 / ? | Show keyboard shortcuts |
 | F10 / q | Quit |
 
 The queue is stored in memory for the current session. Transfers handle individual files, and remote browsing uses lftp's line-oriented listing, which requires names without line breaks. Downloads refuse to overwrite existing files. Uploads check for an existing destination before starting. Interrupting an active transfer can leave a partial file.
+
+## Search a directory
+
+Focus the local or server pane, press **/** or **Ctrl+F**, and type in the search box at the bottom of that pane. The listing narrows as you type and matches files and folders in the current directory by any part of their name, regardless of case.
+
+Use the arrow keys to select a match and **Insert** to queue a file. **Enter** keeps the filter and returns to the listing, where you can open a matching folder. **Esc** clears the filter. Each pane keeps its own filter while you switch focus. Opening a different directory clears that pane's filter.
+
+## Download segments and directory cache
+
+Downloads default to two segments. Press **F3** to lower the segment limit by one or **F4** to raise it by one. The minimum is one. Press **s** to enter a value directly or launch with `./zing.py --segments 4`. Values above one use lftp's `pget -n`, which can use fewer segments for small files. Each download keeps the setting it had when queued. Uploads use lftp's `put`.
+
+Zing caches server directory listings for the current session. Returning to a cached directory skips the server scan. Press **F5** to see changes made outside Zing. Completed uploads invalidate the destination's cached listing.
 
 ## SHA-256 verification
 

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from lftp_backend import LftpClient, RemoteEntry, Transfer, TransferQueue, parse_listing
+from lftp_backend import LftpClient, RemoteEntry, Transfer, TransferQueue, parse_listing, parse_segments
 
 
 class ListingTests(unittest.TestCase):
@@ -24,6 +24,14 @@ class ListingTests(unittest.TestCase):
         ])
 
 
+class SegmentTests(unittest.TestCase):
+    def test_requires_a_valid_lftp_connection_count(self):
+        self.assertEqual(parse_segments(" 4 "), 4)
+        for value in ("0", "-1", "1.5", "3; pwd", "2147483648"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_segments(value)
+
+
 @unittest.skipUnless(shutil.which("lftp"), "requires lftp")
 class QueueTests(unittest.TestCase):
     def setUp(self):
@@ -38,9 +46,10 @@ class QueueTests(unittest.TestCase):
         self.queue = TransferQueue(LftpClient(shutil.which("lftp")))
         self.addCleanup(self.queue.close)
 
-    def add(self, name, upload=False, verify_sha256=False):
+    def add(self, name, upload=False, verify_sha256=False, segments=1):
         item = Transfer(
-            upload, self.site, ".", self.local / name, self.site, verify_sha256=verify_sha256
+            upload, self.site, ".", self.local / name, self.site,
+            verify_sha256=verify_sha256, segments=segments,
         )
         self.queue.add(item)
         return item
@@ -81,7 +90,7 @@ class QueueTests(unittest.TestCase):
         (self.local / "existing").write_text("local copy")
         (self.remote / "existing").write_text("remote copy")
         (self.local / "new").write_text("new file")
-        download = self.add("existing")
+        download = self.add("existing", segments=3)
         upload = self.add("existing", upload=True)
         new = self.add("new", upload=True)
 
@@ -92,13 +101,15 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((self.remote / "new").read_text(), "new file")
 
     def test_verifies_binary_download_and_upload(self):
-        data = bytes(range(256)) * 8192
+        data = bytes(range(256)) * 16384
         download_name = "-binary's ; file@"
         (self.remote / download_name).write_bytes(data)
         (self.local / "empty").touch()
-        download = self.add(download_name, verify_sha256=True)
-        upload = self.add("empty", upload=True, verify_sha256=True)
+        download = self.add(download_name, verify_sha256=True, segments=3)
+        upload = self.add("empty", upload=True, verify_sha256=True, segments=3)
 
+        self.assertTrue(download.command.startswith("command pget -n 3 "))
+        self.assertTrue(upload.command.startswith("command put "))
         self.assertEqual(self.run_queue(), [download, upload])
         self.assertEqual([item.state for item in self.queue.items], ["Verified", "Verified"])
         self.assertEqual((self.local / download_name).read_bytes(), data)

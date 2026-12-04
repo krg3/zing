@@ -16,6 +16,10 @@ from urllib.parse import quote as url_quote, unquote, urlsplit
 from urllib.request import url2pathname
 
 
+DEFAULT_SEGMENTS = 2
+MAX_SEGMENTS = 2_147_483_647  # lftp parses -n as a signed int.
+
+
 def validate_site(value: str) -> str:
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise ValueError("The server URL contains a control character.")
@@ -38,6 +42,16 @@ def quote(value: str) -> str:
 
 def remote_argument(path: str) -> str:
     return quote("./" + path)
+
+
+def parse_segments(value: str) -> int:
+    text = value.strip()
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ValueError("Enter a positive whole number of download segments.")
+    digits = text.lstrip("0")
+    if not digits or len(digits) > len(str(MAX_SEGMENTS)) or int(digits) > MAX_SEGMENTS:
+        raise ValueError(f"Download segments must be between 1 and {MAX_SEGMENTS}.")
+    return int(digits)
 
 
 def backend_environment() -> dict[str, str]:
@@ -229,6 +243,7 @@ class Transfer:
     state: str = "Pending"
     error: str = ""
     verify_sha256: bool = False
+    segments: int = DEFAULT_SEGMENTS
 
     @property
     def command(self) -> str:
@@ -236,6 +251,8 @@ class Transfer:
         remote = remote_argument(self.local.name)
         if self.upload:
             return f"command put {local} -o {remote}"
+        if self.segments > 1:
+            return f"command pget -n {self.segments} {remote} -o {local}"
         return f"command get {remote} -o {local}"
 
 

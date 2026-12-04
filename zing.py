@@ -12,13 +12,16 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
 from lftp_backend import (
+    DEFAULT_SEGMENTS,
     LIST_DIRECTORY,
+    MAX_SEGMENTS,
     LftpClient,
     LftpProcess,
     RemoteEntry,
     Transfer,
     TransferQueue,
     parse_listing,
+    parse_segments,
     validate_site,
 )
 
@@ -28,14 +31,30 @@ class Pane:
     entries: list[RemoteEntry] = field(default_factory=list)
     cursor: int = 0
     offset: int = 0
+    query: str = ""
+    all_entries: list[RemoteEntry] = field(default_factory=list, init=False, repr=False)
 
     @property
     def selected(self) -> RemoteEntry | None:
         return self.entries[self.cursor] if self.entries else None
 
     def replace(self, entries: list[RemoteEntry], preferred: str | None = None) -> None:
-        ordered = sorted(entries, key=lambda item: (item.kind != "d", item.name.casefold()))
-        self.entries = [RemoteEntry("..", "d"), *ordered]
+        self.all_entries = sorted(entries, key=lambda item: (item.kind != "d", item.name.casefold()))
+        self.filter_entries(preferred)
+
+    def search(self, query: str) -> None:
+        selected = self.selected
+        self.query = query
+        self.filter_entries(selected.name if selected else None)
+
+    def filter_entries(self, preferred: str | None) -> None:
+        if self.query:
+            needle = self.query.casefold()
+            self.entries = [
+                entry for entry in self.all_entries if needle in entry.name.casefold()
+            ]
+        else:
+            self.entries = [RemoteEntry("..", "d"), *self.all_entries]
         self.cursor = next(
             (index for index, entry in enumerate(self.entries) if entry.name == preferred), 0
         )
@@ -47,9 +66,9 @@ def viewport(cursor: int, offset: int, height: int, count: int) -> int:
     return max(offset, cursor - height + 1)
 
 
-def clipped(value: str, width: int) -> str:
+def clipped(value: str, width: int, *, tail: bool = False) -> str:
     result = []
-    for char in value:
+    for char in reversed(value) if tail else value:
         if not char.isprintable():
             char = ascii(char)[1:-1]
         char_width = len(char)
@@ -62,29 +81,33 @@ def clipped(value: str, width: int) -> str:
             break
         result.append(char)
         width -= char_width
-    return "".join(result)
+    return "".join(reversed(result) if tail else result)
 
 
 HELP = (
     "Tab / Shift+Tab    Focus local, server, or queue",
+    "/ or Ctrl+F        Search the focused file pane",
     "↑ ↓ / PgUp PgDn    Move selection",
     "Enter / Backspace  Open a folder / go to its parent",
     "F2 / c             Connect to a server URL",
-    "F5 / a             Queue upload (local) or download (server)",
+    "F3 / F4            Decrease / increase download segments",
+    "s                  Enter a download segment count",
+    "Insert / a         Queue upload (local) or download (server)",
+    "F5 / Ctrl+R        Rescan both file panes",
     "F6 / p             Move pending transfer to the front",
     "F7 / v             Toggle SHA-256 for new transfers",
     "+ / -              Move pending transfer earlier / later",
     "F8 / Del           Remove the selected queue item",
     "F9 / Space         Run or pause the queue",
     "Enter (queue)      Show paths and transfer status",
-    "Ctrl+R             Refresh both file panes",
     "F10 / q            Quit",
 )
 
 
 class Zing:
     def __init__(
-        self, screen, executable: str, local_path: Path, site: str | None, verify_sha256: bool = False
+        self, screen, executable: str, local_path: Path, site: str | None,
+        verify_sha256: bool = False, segments: int = DEFAULT_SEGMENTS,
     ):
         self.screen = screen
         self.client = LftpClient(executable, site)
@@ -93,17 +116,22 @@ class Zing:
         self.remote = Pane()
         self.queue = TransferQueue(self.client)
         self.verify_sha256 = verify_sha256
+        self.segments = segments
         self.queue_cursor = 0
         self.queue_offset = 0
         self.focus = 1
+        self.search_editing = False
         self.status = "Press F2 to connect."
         self.site = None
         self.directory = "."
         self.remote_location = ""
         self.listing: LftpProcess | None = None
         self.listing_target = None
+        self.remote_cache: dict[tuple[str, str], tuple[str, list[RemoteEntry]]] = {}
+        self.uploads_during_listing: set[tuple[str, str]] = set()
         self.dialog: str | None = None
-        self.url_input = ""
+        self.dialog_input = ""
+        self.dialog_error = ""
         self.details: tuple[str, ...] = ()
         self.refresh_local(local_path)
         if site is not None:
@@ -123,12 +151,24 @@ class Zing:
         except OSError as error:
             self.status = str(error)
             return
+        if path != self.local_path:
+            self.local.query = ""
+            if self.focus == 0:
+                self.search_editing = False
         self.local_path = path
         self.local.replace(entries, preferred)
 
-    def browse(self, site: str, directory: str, preferred: str | None = None) -> None:
+    def browse(
+        self, site: str, directory: str, preferred: str | None = None, *, rescan: bool = False
+    ) -> None:
         if self.listing is not None:
             self.status = "The server listing is still loading."
+            return
+        cached = self.remote_cache.get((site, directory))
+        if not rescan and cached is not None:
+            location, entries = cached
+            self.show_remote(site, directory, location, entries, preferred)
+            self.status = f"{len(entries)} cached server entries. F5 rescans."
             return
         try:
             self.listing = self.client.run(site, directory, LIST_DIRECTORY)
@@ -138,30 +178,51 @@ class Zing:
         self.listing_target = site, directory, preferred
         self.status = "Loading server directory…"
 
-    def poll(self) -> None:
-        if self.listing is not None:
-            result = self.listing.result()
-            if result is not None:
-                self.listing = None
-                site, directory, preferred = self.listing_target
-                output, error = result
-                try:
-                    if error:
-                        raise ValueError(error)
-                    location, entries = parse_listing(output)
-                except ValueError as failure:
-                    self.status = str(failure)
-                else:
-                    self.site, self.directory, self.remote_location = site, directory, location
-                    self.remote.replace(entries, preferred)
-                    self.status = f"{len(entries)} server entries."
+    def show_remote(
+        self, site: str, directory: str, location: str, entries: list[RemoteEntry],
+        preferred: str | None,
+    ) -> None:
+        if (site, directory) != (self.site, self.directory):
+            self.remote.query = ""
+            if self.focus == 1:
+                self.search_editing = False
+        self.site, self.directory, self.remote_location = site, directory, location
+        self.remote.replace(entries, preferred)
 
+    def poll_listing(self) -> None:
+        if self.listing is None:
+            return
+        result = self.listing.result()
+        if result is None:
+            return
+        self.listing = None
+        site, directory, preferred = self.listing_target
+        uploads = self.uploads_during_listing
+        self.uploads_during_listing = set()
+        output, error = result
+        try:
+            if error:
+                raise ValueError(error)
+            location, entries = parse_listing(output)
+        except ValueError as failure:
+            self.status = str(failure)
+            return
+        if (site, directory) in uploads or (site, location) in uploads:
+            self.browse(site, directory, preferred, rescan=True)
+            return
+        self.remote_cache[site, directory] = location, entries
+        self.show_remote(site, directory, location, entries, preferred)
+        self.status = f"{len(entries)} server entries."
+
+    def poll(self) -> None:
+        self.poll_listing()
         finished = self.queue.tick()
         if finished is None:
             return
         if finished.upload and finished.state != "Failed":
-            if self.listing is None and (self.site, self.directory) == (
-                finished.site, finished.directory
+            self.invalidate_upload_directory(finished)
+            if self.listing is None and self.site == finished.site and (
+                self.directory == finished.directory or self.remote_location == finished.remote_location
             ):
                 self.refresh_remote()
         elif not finished.upload and finished.state != "Failed" and finished.local.parent == self.local_path:
@@ -171,10 +232,23 @@ class Zing:
         if finished.error:
             self.status += f" · {finished.error}"
 
+    def invalidate_upload_directory(self, item: Transfer) -> None:
+        self.remote_cache.pop((item.site, item.directory), None)
+        aliases = [
+            key for key, (location, _) in self.remote_cache.items()
+            if key[0] == item.site and location == item.remote_location
+        ]
+        for key in aliases:
+            del self.remote_cache[key]
+        if self.listing is not None:
+            self.uploads_during_listing.update((
+                (item.site, item.directory), (item.site, item.remote_location),
+            ))
+
     def refresh_remote(self) -> None:
         if self.site is not None:
             selected = self.remote.selected
-            self.browse(self.site, self.directory, selected.name if selected else None)
+            self.browse(self.site, self.directory, selected.name if selected else None, rescan=True)
 
     def navigate(self, parent: bool = False) -> None:
         pane = self.local if self.focus == 0 else self.remote
@@ -215,7 +289,7 @@ class Zing:
                 return
         item = Transfer(
             upload, self.site, self.directory, self.local_path / entry.name, self.remote_location,
-            verify_sha256=self.verify_sha256,
+            verify_sha256=self.verify_sha256, segments=self.segments,
         )
         self.queue_cursor = self.queue.add(item)
         self.status = f"Queued {'upload' if upload else 'download'}: {entry.name}"
@@ -236,11 +310,13 @@ class Zing:
     def move_cursor(self, key) -> None:
         rows = self.screen.getmaxyx()[0]
         queue_height = self.queue_height(rows)
-        page = max(1, queue_height - 2 if self.focus == 2 else rows - queue_height - 5)
         if self.focus == 2:
+            page = max(1, queue_height - 2)
             cursor, count = self.queue_cursor, len(self.queue.items)
         else:
             pane = self.local if self.focus == 0 else self.remote
+            search_row = bool(pane.query or self.search_editing)
+            page = max(1, rows - queue_height - 5 - search_row)
             cursor, count = pane.cursor, len(pane.entries)
 
         if key == curses.KEY_HOME:
@@ -260,19 +336,27 @@ class Zing:
             pane.cursor = cursor
 
     def dialog_keys(self, key) -> bool:
-        if self.dialog == "connect":
+        if self.dialog in {"connect", "segments"}:
             if key == "\x1b":
                 self.dialog = None
             elif key in ("\n", "\r", curses.KEY_ENTER):
-                site = validate_site(self.url_input.strip())
+                try:
+                    if self.dialog == "connect":
+                        site = validate_site(self.dialog_input.strip())
+                        self.browse(site, ".", rescan=True)
+                    else:
+                        self.segments = parse_segments(self.dialog_input)
+                        self.status = f"New downloads use up to {self.segments} segments."
+                except ValueError as error:
+                    self.dialog_error = str(error)
+                    return True
                 self.dialog = None
-                self.browse(site, ".")
             elif key in ("\b", "\x7f", curses.KEY_BACKSPACE):
-                self.url_input = self.url_input[:-1]
+                self.dialog_input = self.dialog_input[:-1]
             elif key == "\x15":
-                self.url_input = ""
+                self.dialog_input = ""
             elif isinstance(key, str) and key.isprintable():
-                self.url_input += key
+                self.dialog_input += key
         elif self.dialog == "quit":
             if key in ("y", "Y"):
                 return False
@@ -282,9 +366,38 @@ class Zing:
             self.dialog = None
         return True
 
+    def search_keys(self, key, pane: Pane) -> bool:
+        if key == "\x1b" and (self.search_editing or pane.query):
+            self.search_editing = False
+            pane.search("")
+            return True
+        if key == "\x06" or (key == "/" and not self.search_editing):
+            self.search_editing = True
+            return True
+        if not self.search_editing:
+            return False
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            self.search_editing = False
+        elif key in ("\b", "\x7f", curses.KEY_BACKSPACE):
+            pane.search(pane.query[:-1])
+        elif key == "\x15":
+            pane.search("")
+        elif isinstance(key, str) and key.isprintable():
+            pane.search(pane.query + key)
+        else:
+            return False
+        return True
+
     def handle(self, key) -> bool:
         if self.dialog:
             return self.dialog_keys(key)
+        if self.focus != 2:
+            pane = self.local if self.focus == 0 else self.remote
+            if self.search_keys(key, pane):
+                return True
+        elif key in ("/", "\x06"):
+            self.status = "Focus the local or server pane to search."
+            return True
         if key in (curses.KEY_F10, "q", "\x1b"):
             if self.queue.active or any(item.state == "Pending" for item in self.queue.items):
                 self.dialog = "quit"
@@ -292,10 +405,16 @@ class Zing:
                 return False
         elif key in (curses.KEY_F1, "?"):
             self.dialog = "help"
-        elif key in (curses.KEY_F2, "c"):
-            self.url_input = ""
-            self.dialog = "connect"
+        elif key in (curses.KEY_F2, "c", "s"):
+            self.dialog_input = ""
+            self.dialog_error = ""
+            self.dialog = "connect" if key in (curses.KEY_F2, "c") else "segments"
+        elif key in (curses.KEY_F3, curses.KEY_F4):
+            step = -1 if key == curses.KEY_F3 else 1
+            self.segments = min(MAX_SEGMENTS, max(1, self.segments + step))
+            self.status = f"Segment limit for new downloads: {self.segments}"
         elif key in ("\t", curses.KEY_BTAB):
+            self.search_editing = False
             self.focus = (self.focus + (-1 if key == curses.KEY_BTAB else 1)) % 3
         elif key in (
             curses.KEY_UP, curses.KEY_DOWN, curses.KEY_HOME, curses.KEY_END,
@@ -312,12 +431,15 @@ class Zing:
                     f"Local   {item.local}",
                     f"Server  {item.remote_location.rstrip('/')}/{item.local.name}",
                     f"SHA-256 verification {'enabled' if item.verify_sha256 else 'disabled'}",
-                    item.error,
                 )
+                if not item.upload:
+                    self.details += (f"Maximum download segments  {item.segments}",)
+                if item.error:
+                    self.details += (item.error,)
                 self.dialog = "details"
         elif key in ("\b", "\x7f", curses.KEY_BACKSPACE) and self.focus != 2:
             self.navigate(parent=True)
-        elif key in (curses.KEY_F5, "a"):
+        elif key in (curses.KEY_IC, "a"):
             self.enqueue()
         elif key in (curses.KEY_F6, "p", "+", "-", curses.KEY_F8, curses.KEY_DC):
             self.queue_action(key)
@@ -328,7 +450,7 @@ class Zing:
         elif key in (curses.KEY_F9, " "):
             self.queue.running = not self.queue.running
             self.status = "Queue running." if self.queue.running else "Queue paused."
-        elif key == "\x12":
+        elif key in (curses.KEY_F5, "\x12"):
             selected = self.local.selected
             self.refresh_local(self.local_path, selected.name if selected else None)
             self.refresh_remote()
@@ -349,6 +471,14 @@ class Zing:
 
     def draw_pane(self, pane: Pane, col: int, width: int, height: int, title: str, focused: bool):
         self.header(1, col, width, title, focused)
+        editing = focused and self.search_editing
+        if editing or pane.query:
+            height -= 1
+            query = clipped(pane.query, width - 9, tail=True)
+            caret = "▏" if editing else ""
+            self.header(height + 2, col, width, f" Search {query}{caret}", editing)
+            if pane.query and not pane.entries:
+                self.write(2, col, "  No matches", width, curses.A_DIM)
         pane.offset = viewport(pane.cursor, pane.offset, height, len(pane.entries))
         for index, item in enumerate(pane.entries[pane.offset:pane.offset + height], pane.offset):
             label = item.name + {"d": "/", "l": "@"}.get(item.kind, "")
@@ -369,7 +499,7 @@ class Zing:
         visible = height - 1
         self.queue_offset = viewport(self.queue_cursor, self.queue_offset, visible, len(items))
         if not items:
-            self.write(top + 1, 0, "  Select a file and press F5 to add it.", width)
+            self.write(top + 1, 0, "  Select a file and press Insert to queue it.", width)
         for index, item in enumerate(items[self.queue_offset:self.queue_offset + visible], self.queue_offset):
             direction = "Upload" if item.upload else "Download"
             label = f"  {item.state:<10} {direction:<8} {item.local.name}"
@@ -377,10 +507,17 @@ class Zing:
             self.write(top + index - self.queue_offset + 1, 0, label, width, style)
 
     def draw_dialog(self, rows: int, cols: int) -> None:
+        width = min(76, cols - 2)
         if self.dialog == "connect":
-            lines = ("Connect to server", "FTP, FTPS, SFTP, or file URL", self.url_input[-(cols - 8):],
-                     self.status if self.status != "Press F2 to connect." else "",
-                     "Enter Connect   Esc Cancel")
+            lines = (
+                "Connect to server", "FTP, FTPS, SFTP, or file URL",
+                self.dialog_input[-(width - 2):], self.dialog_error, "Enter Connect   Esc Cancel",
+            )
+        elif self.dialog == "segments":
+            lines = (
+                "Download segments", f"Current maximum  {self.segments}",
+                self.dialog_input[-(width - 2):], self.dialog_error, "Enter Save   Esc Cancel",
+            )
         elif self.dialog == "help":
             lines = ("Keyboard shortcuts", *HELP, "Press any key to close.")
         elif self.dialog == "details":
@@ -393,7 +530,6 @@ class Zing:
             )
             lines = ("Quit Zing?", "Pending transfers will be discarded.",
                      message, "Y Quit   N Stay")
-        width = min(76, cols - 2)
         left = (cols - width) // 2
         top = max(0, (rows - len(lines) - 2) // 2)
         self.header(top, left, width, f" {lines[0]}", True)
@@ -412,7 +548,7 @@ class Zing:
             screen.refresh()
             return
 
-        self.write(0, 0, " ZING", cols, curses.A_BOLD)
+        self.write(0, 0, f" ZING   / Search   Download segments: {self.segments}", cols, curses.A_BOLD)
         queue_height = self.queue_height(rows)
         queue_top = rows - queue_height - 3
         split = cols // 2
@@ -423,10 +559,16 @@ class Zing:
                        f" Server  {remote_title}", self.focus == 1)
         self.draw_queue(queue_top, queue_height, cols)
         self.write(rows - 3, 0, f" {self.status}", cols, curses.A_DIM)
-        if cols >= 86:
-            keys = (" F1 Help  F2 Connect  F5 Queue  F6 First  F7 SHA-256  F8 Remove  F9 Run/Pause  F10 Quit",)
+        if cols >= 60:
+            keys = (
+                " F1 Help  F2 Connect  F3/F4 Seg −/+  Ins Queue  F5 Rescan",
+                " F6 First  F7 SHA-256  F8 Remove  F9 Run/Pause  F10 Quit",
+            )
         else:
-            keys = (" F1 Help  F2 Connect  F5 Queue  F7 SHA-256", " F6 First  F8 Remove  F9 Run/Pause  F10 Quit")
+            keys = (
+                " F1 Help  F2 Connect  F3/F4 Seg −/+  Ins Queue",
+                " F5 Rescan  F8 Remove  F9 Run/Pause  F10 Quit",
+            )
         for row, legend in enumerate(keys, rows - 2):
             self.write(row, 0, legend, cols - 1)
         if self.dialog:
@@ -467,6 +609,8 @@ def main() -> int:
     parser.add_argument("server", nargs="?", help="initial ftp://, ftps://, sftp://, or file:/// URL")
     parser.add_argument("--local", type=Path, default=Path.cwd(), help="initial local directory")
     parser.add_argument("--verify-sha256", action="store_true", help="verify uploads and downloads with SHA-256")
+    parser.add_argument("--segments", metavar="N", default=DEFAULT_SEGMENTS, type=parse_segments,
+                        help=f"maximum segments per download (default: {DEFAULT_SEGMENTS})")
     args = parser.parse_args()
     executable = shutil.which("lftp")
     if executable is None:
@@ -486,7 +630,9 @@ def main() -> int:
     except ValueError as error:
         parser.error(str(error))
     try:
-        curses.wrapper(lambda screen: Zing(screen, executable, local_path, site, args.verify_sha256).run())
+        curses.wrapper(
+            lambda screen: Zing(screen, executable, local_path, site, args.verify_sha256, args.segments).run()
+        )
     except KeyboardInterrupt:
         return 130
     except curses.error as error:
