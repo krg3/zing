@@ -3,12 +3,13 @@
 
 import argparse
 import curses
+import os
 import posixpath
 import shutil
 import sys
 import unicodedata
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from lftp_backend import (
     LIST_DIRECTORY,
@@ -71,6 +72,7 @@ HELP = (
     "F2 / c             Connect to a server URL",
     "F5 / a             Queue upload (local) or download (server)",
     "F6 / p             Move pending transfer to the front",
+    "F7 / v             Toggle SHA-256 for new transfers",
     "+ / -              Move pending transfer earlier / later",
     "F8 / Del           Remove the selected queue item",
     "F9 / Space         Run or pause the queue",
@@ -81,13 +83,16 @@ HELP = (
 
 
 class Zing:
-    def __init__(self, screen, executable: str, local_path: Path, site: str | None):
+    def __init__(
+        self, screen, executable: str, local_path: Path, site: str | None, verify_sha256: bool = False
+    ):
         self.screen = screen
         self.client = LftpClient(executable, site)
         self.local_path = local_path
         self.local = Pane()
         self.remote = Pane()
         self.queue = TransferQueue(self.client)
+        self.verify_sha256 = verify_sha256
         self.queue_cursor = 0
         self.queue_offset = 0
         self.focus = 1
@@ -154,17 +159,17 @@ class Zing:
         finished = self.queue.tick()
         if finished is None:
             return
-        self.status = f"{finished.state}: {finished.local.name}"
-        if finished.error:
-            self.status += f" · {finished.error}"
-        elif finished.upload:
+        if finished.upload and finished.state != "Failed":
             if self.listing is None and (self.site, self.directory) == (
                 finished.site, finished.directory
             ):
                 self.refresh_remote()
-        elif finished.local.parent == self.local_path:
+        elif not finished.upload and finished.state != "Failed" and finished.local.parent == self.local_path:
             selected = self.local.selected
             self.refresh_local(self.local_path, selected.name if selected else None)
+        self.status = f"{finished.state}: {finished.local.name}"
+        if finished.error:
+            self.status += f" · {finished.error}"
 
     def refresh_remote(self) -> None:
         if self.site is not None:
@@ -199,8 +204,18 @@ class Zing:
         if entry is None or entry.kind not in {"-", "l"}:
             self.status = "Select a file to transfer."
             return
+        if os.name == "nt" and not upload:
+            name = entry.name
+            if (
+                PureWindowsPath(name).is_reserved()
+                or name.endswith((" ", "."))
+                or any(char in '<>:"\\|?*' or ord(char) < 32 for char in name)
+            ):
+                self.status = "Windows cannot store a file with that name."
+                return
         item = Transfer(
-            upload, self.site, self.directory, self.local_path / entry.name, self.remote_location
+            upload, self.site, self.directory, self.local_path / entry.name, self.remote_location,
+            verify_sha256=self.verify_sha256,
         )
         self.queue_cursor = self.queue.add(item)
         self.status = f"Queued {'upload' if upload else 'download'}: {entry.name}"
@@ -296,6 +311,7 @@ class Zing:
                     f"{'Upload' if item.upload else 'Download'} · {item.state}",
                     f"Local   {item.local}",
                     f"Server  {item.remote_location.rstrip('/')}/{item.local.name}",
+                    f"SHA-256 verification {'enabled' if item.verify_sha256 else 'disabled'}",
                     item.error,
                 )
                 self.dialog = "details"
@@ -305,6 +321,10 @@ class Zing:
             self.enqueue()
         elif key in (curses.KEY_F6, "p", "+", "-", curses.KEY_F8, curses.KEY_DC):
             self.queue_action(key)
+        elif key in (curses.KEY_F7, "v"):
+            self.verify_sha256 = not self.verify_sha256
+            mode = "on" if self.verify_sha256 else "off"
+            self.status = f"SHA-256 verification {mode} for new transfers."
         elif key in (curses.KEY_F9, " "):
             self.queue.running = not self.queue.running
             self.status = "Queue running." if self.queue.running else "Queue paused."
@@ -343,14 +363,16 @@ class Zing:
         items = self.queue.items
         pending = sum(item.state == "Pending" for item in items)
         mode = "Running" if self.queue.running else "Paused"
-        self.header(top, 0, width, f" Queue  ·  {mode}  ·  {pending} pending", self.focus == 2)
+        verify = "on" if self.verify_sha256 else "off"
+        title = f" Queue · {mode} · {pending} pending · SHA-256 {verify}"
+        self.header(top, 0, width, title, self.focus == 2)
         visible = height - 1
         self.queue_offset = viewport(self.queue_cursor, self.queue_offset, visible, len(items))
         if not items:
             self.write(top + 1, 0, "  Select a file and press F5 to add it.", width)
         for index, item in enumerate(items[self.queue_offset:self.queue_offset + visible], self.queue_offset):
             direction = "Upload" if item.upload else "Download"
-            label = f"  {item.state:<8} {direction:<8} {item.local.name}"
+            label = f"  {item.state:<10} {direction:<8} {item.local.name}"
             style = self.accent if self.focus == 2 and index == self.queue_cursor else 0
             self.write(top + index - self.queue_offset + 1, 0, label, width, style)
 
@@ -364,8 +386,13 @@ class Zing:
         elif self.dialog == "details":
             lines = ("Transfer details", *self.details, "Press any key to close.")
         else:
+            active = self.queue.active
+            message = (
+                "The active verification will stop." if active and active.state == "Verifying"
+                else "An active transfer will stop and may leave a partial file."
+            )
             lines = ("Quit Zing?", "Pending transfers will be discarded.",
-                     "An active transfer will stop and may leave a partial file.", "Y Quit   N Stay")
+                     message, "Y Quit   N Stay")
         width = min(76, cols - 2)
         left = (cols - width) // 2
         top = max(0, (rows - len(lines) - 2) // 2)
@@ -396,10 +423,10 @@ class Zing:
                        f" Server  {remote_title}", self.focus == 1)
         self.draw_queue(queue_top, queue_height, cols)
         self.write(rows - 3, 0, f" {self.status}", cols, curses.A_DIM)
-        if cols >= 78:
-            keys = (" F1 Help  F2 Connect  F5 Queue  F6 First  F8 Remove  F9 Run/Pause  F10 Quit",)
+        if cols >= 86:
+            keys = (" F1 Help  F2 Connect  F5 Queue  F6 First  F7 SHA-256  F8 Remove  F9 Run/Pause  F10 Quit",)
         else:
-            keys = (" F1 Help  F2 Connect  F5 Queue", " F6 First  F8 Remove  F9 Run/Pause  F10 Quit")
+            keys = (" F1 Help  F2 Connect  F5 Queue  F7 SHA-256", " F6 First  F8 Remove  F9 Run/Pause  F10 Quit")
         for row, legend in enumerate(keys, rows - 2):
             self.write(row, 0, legend, cols - 1)
         if self.dialog:
@@ -439,10 +466,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Browse servers and queue file transfers through lftp.")
     parser.add_argument("server", nargs="?", help="initial ftp://, ftps://, sftp://, or file:/// URL")
     parser.add_argument("--local", type=Path, default=Path.cwd(), help="initial local directory")
+    parser.add_argument("--verify-sha256", action="store_true", help="verify uploads and downloads with SHA-256")
     args = parser.parse_args()
     executable = shutil.which("lftp")
     if executable is None:
         parser.error("lftp was not found on PATH")
+    if os.name == "nt":
+        if shutil.which("cygpath.exe") is None:
+            parser.error("MSYS2 cygpath.exe was not found on PATH")
+        if getattr(sys, "frozen", False):
+            # Restore Windows' DLL search path for the external MSYS2 programs.
+            import ctypes
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
     local_path = args.local.expanduser().resolve()
     if not local_path.is_dir():
         parser.error(f"local directory does not exist: {local_path}")
@@ -451,7 +486,7 @@ def main() -> int:
     except ValueError as error:
         parser.error(str(error))
     try:
-        curses.wrapper(lambda screen: Zing(screen, executable, local_path, site).run())
+        curses.wrapper(lambda screen: Zing(screen, executable, local_path, site, args.verify_sha256).run())
     except KeyboardInterrupt:
         return 130
     except curses.error as error:

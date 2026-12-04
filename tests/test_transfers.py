@@ -3,6 +3,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from lftp_backend import LftpClient, RemoteEntry, Transfer, TransferQueue, parse_listing
 
@@ -37,8 +38,10 @@ class QueueTests(unittest.TestCase):
         self.queue = TransferQueue(LftpClient(shutil.which("lftp")))
         self.addCleanup(self.queue.close)
 
-    def add(self, name, upload=False):
-        item = Transfer(upload, self.site, ".", self.local / name, self.site)
+    def add(self, name, upload=False, verify_sha256=False):
+        item = Transfer(
+            upload, self.site, ".", self.local / name, self.site, verify_sha256=verify_sha256
+        )
         self.queue.add(item)
         return item
 
@@ -87,3 +90,53 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((self.local / "existing").read_text(), "local copy")
         self.assertEqual((self.remote / "existing").read_text(), "remote copy")
         self.assertEqual((self.remote / "new").read_text(), "new file")
+
+    def test_verifies_binary_download_and_upload(self):
+        data = bytes(range(256)) * 8192
+        download_name = "-binary's ; file@"
+        (self.remote / download_name).write_bytes(data)
+        (self.local / "empty").touch()
+        download = self.add(download_name, verify_sha256=True)
+        upload = self.add("empty", upload=True, verify_sha256=True)
+
+        self.assertEqual(self.run_queue(), [download, upload])
+        self.assertEqual([item.state for item in self.queue.items], ["Verified", "Verified"])
+        self.assertEqual((self.local / download_name).read_bytes(), data)
+        self.assertEqual((self.remote / "empty").read_bytes(), b"")
+
+    def test_mismatch_is_reported_and_remaining_transfer_runs(self):
+        (self.remote / "change").write_bytes(b"original")
+        (self.remote / "next").write_bytes(b"next")
+        item = self.add("change", verify_sha256=True)
+        after = self.add("next")
+        run = self.queue.client.run
+
+        def change_after_transfer(site, directory, command, *, stream=False):
+            if stream:
+                item.local.write_bytes(b"modified")
+            return run(site, directory, command, stream=stream)
+
+        with patch.object(LftpClient, "run", side_effect=change_after_transfer):
+            self.assertEqual(self.run_queue(), [item, after])
+
+        self.assertEqual(item.state, "Mismatch")
+        self.assertIn("SHA-256", item.error)
+        self.assertEqual(item.local.read_bytes(), b"modified")
+        self.assertEqual(after.state, "Done")
+
+    def test_unreadable_copy_reports_unverified_after_upload(self):
+        (self.local / "upload").write_bytes(b"sent")
+        item = self.add("upload", upload=True, verify_sha256=True)
+        run = self.queue.client.run
+
+        def remove_local_after_upload(site, directory, command, *, stream=False):
+            if stream:
+                item.local.unlink()
+            return run(site, directory, command, stream=stream)
+
+        with patch.object(LftpClient, "run", side_effect=remove_local_after_upload):
+            self.assertEqual(self.run_queue(), [item])
+
+        self.assertEqual(item.state, "Unverified")
+        self.assertIn("Could not read", item.error)
+        self.assertEqual((self.remote / "upload").read_bytes(), b"sent")

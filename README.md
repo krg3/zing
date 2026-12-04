@@ -26,6 +26,7 @@ Select a file in the local pane to queue an upload, or select one in the server 
 | F5 / a | Add the selected file to the queue |
 | F6 / p | Move the selected pending transfer to the front |
 | + / - | Move the selected pending transfer earlier or later |
+| F7 / v | Toggle SHA-256 verification for newly queued transfers |
 | F8 / Delete | Remove the selected pending or finished queue entry |
 | F9 / Space | Run or pause the queue |
 | Enter in the queue | Show the selected transfer's paths, status, and any error |
@@ -35,8 +36,36 @@ Select a file in the local pane to queue an upload, or select one in the server 
 
 The queue is stored in memory for the current session. Transfers handle individual files, and remote browsing uses lftp's line-oriented listing, which requires names without line breaks. Downloads refuse to overwrite existing files. Uploads check for an existing destination before starting. Interrupting an active transfer can leave a partial file.
 
+## SHA-256 verification
+
+Verification is off by default. Press **F7** before queuing a file, or launch with `./zing.py --verify-sha256` to enable it at startup. Each job keeps the setting it had when it was queued.
+
+After an upload or download, Zing hashes the local file and streams the server copy through lftp to compute its SHA-256. This reads the entire server file again and requires read access, including after an upload. The queue shows **Verified** for a match, **Mismatch** for differing hashes, and **Unverified** if a file could not be checked. Zing keeps the transferred file in each case.
+
 ## Tests
 
 ```sh
 python3 -m unittest discover -s tests
+```
+
+## Executables
+
+The **Package Zing** workflow on GitHub Actions builds x86-64 packages on Linux and Windows. Download the platform artifact from the completed run and extract the archive inside it. The packages contain `zing` on Linux and `zing.exe` on Windows. Both include the Python runtime and use a separately installed lftp.
+
+On Linux, install lftp from your distribution and run `./zing` from a terminal. The workflow builds on Ubuntu 22.04 for glibc-based Linux systems.
+
+On Windows, install [MSYS2](https://www.msys2.org/), then run `pacman -S lftp openssh` in its MSYS shell. Put the MSYS2 `usr\bin` directory first on your Windows terminal's PATH so Zing can find lftp, cygpath, and SSH. For the default MSYS2 installation, run these commands from the extracted folder in PowerShell.
+
+```powershell
+$env:Path = "C:\msys64\usr\bin;$env:Path"
+.\zing.exe
+```
+
+Use `file:///C:/path/to/folder` to try a Windows local directory in the server pane.
+
+To build locally, run these commands on the target operating system with Python 3.12 and pip installed. The result goes in `dist/`.
+
+```sh
+python -m pip install -r requirements-build.txt
+python -m PyInstaller --noconfirm --clean --onefile --name zing --specpath build zing.py
 ```
