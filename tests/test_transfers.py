@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from lftp_backend import LftpClient, RemoteEntry, Transfer, TransferQueue, parse_listing, parse_segments
+from lftp_backend import (
+    LftpClient, RemoteEntry, Transfer, TransferQueue, parse_listing, parse_progress, parse_segments,
+)
 
 
 class ListingTests(unittest.TestCase):
@@ -30,6 +32,24 @@ class SegmentTests(unittest.TestCase):
         for value in ("0", "-1", "1.5", "3; pwd", "2147483648"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 parse_segments(value)
+
+
+class ProgressTests(unittest.TestCase):
+    def test_pget_uses_the_aggregate_progress_for_all_segments(self):
+        report = (
+            b"[0] repeat --weak 0.5s command jobs -v\n"
+            b"[3] pget -n 2 ./data.bin\n"
+            b"\tftp://fixture.test\n"
+            b"\t`./data.bin', got 3145728 of 8388608 (37%)\n"
+            b" \\chunk 0-4194303\n"
+            b"\t`./data.bin' at 1048576 (12%) [Receiving data]\n"
+        )
+        self.assertEqual(parse_progress(report), (3145728, 37))
+
+    def test_single_transfer_progress_can_have_an_unknown_total(self):
+        report = b"[3] put local.bin -o ./data.bin\n\t`local.bin' at 524288 [Sending data]\n"
+        self.assertEqual(parse_progress(report), (524288, None))
+        self.assertIsNone(parse_progress(b"[3] put local.bin\n\tConnecting...\n"))
 
 
 @unittest.skipUnless(shutil.which("lftp"), "requires lftp")
@@ -122,10 +142,10 @@ class QueueTests(unittest.TestCase):
         after = self.add("next")
         run = self.queue.client.run
 
-        def change_after_transfer(site, directory, command, *, stream=False):
-            if stream:
+        def change_after_transfer(site, directory, command, **options):
+            if options.get("stream"):
                 item.local.write_bytes(b"modified")
-            return run(site, directory, command, stream=stream)
+            return run(site, directory, command, **options)
 
         with patch.object(LftpClient, "run", side_effect=change_after_transfer):
             self.assertEqual(self.run_queue(), [item, after])
@@ -140,10 +160,10 @@ class QueueTests(unittest.TestCase):
         item = self.add("upload", upload=True, verify_sha256=True)
         run = self.queue.client.run
 
-        def remove_local_after_upload(site, directory, command, *, stream=False):
-            if stream:
+        def remove_local_after_upload(site, directory, command, **options):
+            if options.get("stream"):
                 item.local.unlink()
-            return run(site, directory, command, stream=stream)
+            return run(site, directory, command, **options)
 
         with patch.object(LftpClient, "run", side_effect=remove_local_after_upload):
             self.assertEqual(self.run_queue(), [item])

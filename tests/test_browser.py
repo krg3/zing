@@ -6,7 +6,16 @@ import unittest
 from pathlib import Path
 
 from lftp_backend import RemoteEntry
-from zing import Zing
+from zing import GUIDE, Zing, guide_rows
+
+
+class GuideTests(unittest.TestCase):
+    def test_guide_uses_one_line_when_it_fits_and_wraps_at_shortcut_boundaries(self):
+        self.assertEqual(len(guide_rows(140)), 1)
+        rows = guide_rows(47)
+        self.assertGreater(len(rows), 1)
+        self.assertTrue(all(len(row) <= 47 for row in rows))
+        self.assertEqual([shortcut for row in rows for shortcut in row.strip().split("  ")], list(GUIDE))
 
 
 class SearchTests(unittest.TestCase):

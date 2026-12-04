@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from dataclasses import dataclass
 from io import BufferedReader
 from pathlib import Path
@@ -119,12 +120,32 @@ def parse_listing(output: str) -> tuple[str, list[RemoteEntry]]:
 # FTP servers can omit Unix permissions. Compare the classified view against
 # the plain names to distinguish symlinks from filenames ending in @.
 LIST_DIRECTORY = "command pwd; command cls -1aB; command cls -1aBF --perms"
+PROGRESS_REPORT = (
+    "command repeat --weak 0.5s "
+    "'command echo ZING_PROGRESS; command jobs -v; command echo ZING_PROGRESS_END' & "
+)
+
+
+def parse_progress(report: bytes) -> tuple[int, int | None] | None:
+    """Read the foreground transfer's aggregate status from an lftp jobs report."""
+    in_transfer = False
+    for line in report.splitlines():
+        if line.startswith(b"["):
+            in_transfer = bool(re.match(rb"\[\d+\] (?:get|pget|put) ", line))
+        elif line.lstrip().startswith(rb"\chunk"):
+            in_transfer = False
+        elif in_transfer:
+            match = re.match(rb"\s+[`'].*'(?: at |, got )(\d+)(?: of \d+)?(?: \((\d+)%\))?", line)
+            if match:
+                count, percent = match.groups()
+                return int(count), min(100, int(percent)) if percent else None
+    return None
 
 
 class LftpProcess:
     def __init__(
         self, executable: str, site: str, directory: str, command: str,
-        password: str | None, *, stream: bool = False,
+        password: str | None, *, stream: bool = False, monitor: bool = False,
     ):
         environment = backend_environment()
         password_option = ""
@@ -135,6 +156,14 @@ class LftpProcess:
             path = urlsplit(site).path
             if re.match(r"/[A-Za-z]:/", path):
                 site = "file://" + url_quote(lftp_path(url2pathname(path)))
+        if monitor:
+            # Keep filenames in the user's encoding and make the status field labels predictable.
+            locale = environment.pop("LC_ALL", None)
+            if locale:
+                environment["LC_CTYPE"] = locale
+            environment["LC_MESSAGES"] = "C"
+            environment["LC_NUMERIC"] = "C"
+            command = PROGRESS_REPORT + command
         script = "; ".join((
             "set cmd:fail-exit yes",
             "set cmd:cls-default ''",
@@ -147,23 +176,53 @@ class LftpProcess:
             "command cd " + remote_argument(directory),
             command,
         ))
-        self.output = None if stream else tempfile.TemporaryFile()
+        self.output = None
+        self.progress_directory = tempfile.TemporaryDirectory() if monitor else None
+        self.progress_fragment = b""
         self.errors = tempfile.TemporaryFile()
         try:
-            self.process = subprocess.Popen(
-                [executable, "-c", script],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE if stream else self.output,
-                stderr=self.errors,
-                env=environment,
-                start_new_session=os.name != "nt",
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-            )
+            with ExitStack() as files:
+                if self.progress_directory is not None:
+                    path = Path(self.progress_directory.name) / "progress"
+                    # Independent open handles keep polling from moving lftp's write offset.
+                    stdout = files.enter_context(path.open("wb"))
+                    self.output = path.open("rb")
+                elif stream:
+                    stdout = subprocess.PIPE
+                else:
+                    self.output = stdout = tempfile.TemporaryFile()
+                self.process = subprocess.Popen(
+                    [executable, "-c", script],
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout,
+                    stderr=self.errors,
+                    env=environment,
+                    start_new_session=os.name != "nt",
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                )
         except BaseException:
             if self.output is not None:
                 self.output.close()
+            if self.progress_directory is not None:
+                self.progress_directory.cleanup()
             self.errors.close()
             raise
+
+    def progress(self) -> tuple[int, int | None] | None:
+        if self.progress_directory is None or self.output is None:
+            return None
+        data = self.output.read()
+        if not data:
+            return None
+        reports = (self.progress_fragment + data).replace(b"\r\n", b"\n").split(
+            b"\nZING_PROGRESS_END\n"
+        )
+        self.progress_fragment = reports.pop()
+        for report in reversed(reports):
+            sample = parse_progress(report)
+            if sample is not None:
+                return sample
+        return None
 
     def result(self) -> tuple[str, str] | None:
         code = self.process.poll()
@@ -171,7 +230,7 @@ class LftpProcess:
             return None
         try:
             if code == 0:
-                if self.output is None:
+                if self.output is None or self.progress_directory is not None:
                     return "", ""
                 self.output.seek(0)
                 return os.fsdecode(self.output.read()), ""
@@ -187,6 +246,8 @@ class LftpProcess:
             self.output.close()
         if self.process.stdout is not None:
             self.process.stdout.close()
+        if self.progress_directory is not None:
+            self.progress_directory.cleanup()
         self.errors.close()
 
     def close(self) -> None:
@@ -228,9 +289,13 @@ class LftpClient:
     executable: str
     password_site: str | None = None
 
-    def run(self, site: str, directory: str, command: str, *, stream: bool = False) -> LftpProcess:
+    def run(
+        self, site: str, directory: str, command: str, *, stream: bool = False, monitor: bool = False
+    ) -> LftpProcess:
         password = os.environ.get("LFTP_PASSWORD") if site == self.password_site else None
-        return LftpProcess(self.executable, site, directory, command, password, stream=stream)
+        return LftpProcess(
+            self.executable, site, directory, command, password, stream=stream, monitor=monitor
+        )
 
 
 @dataclass
@@ -244,6 +309,8 @@ class Transfer:
     error: str = ""
     verify_sha256: bool = False
     segments: int = DEFAULT_SEGMENTS
+    bytes_transferred: int | None = None
+    percent: int | None = None
 
     @property
     def command(self) -> str:
@@ -265,6 +332,7 @@ class FileVerifier:
         self.process = client.run(item.site, item.directory, command, stream=True)
         self.cancelled = Event()
         self.last_read = monotonic()
+        self.bytes_received = 0
         self.outcome = ("Verified", "")
         self.worker = Thread(target=self.compare, daemon=True)
         try:
@@ -273,13 +341,15 @@ class FileVerifier:
             self.process.close()
             raise
 
-    def digest(self, stream: BufferedReader) -> str:
+    def digest(self, stream: BufferedReader, *, remote: bool = False) -> str:
         digest = hashlib.sha256()
         while not self.cancelled.is_set():
             chunk = stream.read1(1024 * 1024)
             if not chunk:
                 break
             self.last_read = monotonic()
+            if remote:
+                self.bytes_received += len(chunk)
             digest.update(chunk)
         return digest.hexdigest()
 
@@ -287,7 +357,7 @@ class FileVerifier:
         try:
             remote = self.process.process.stdout
             assert remote is not None
-            remote_hash = self.digest(remote)
+            remote_hash = self.digest(remote, remote=True)
             if self.process.process.wait() != 0 or self.cancelled.is_set():
                 return
             with self.local.open("rb") as local:
@@ -327,6 +397,24 @@ class TransferQueue:
         self.active: Transfer | None = None
         self.process: LftpProcess | None = None
         self.verifier: FileVerifier | None = None
+        self.network_rate = 0.0
+        self.rate_sample_time = monotonic()
+        self.rate_sample_bytes = 0
+
+    def reset_rate(self) -> None:
+        self.network_rate = 0.0
+        self.rate_sample_time = monotonic()
+        self.rate_sample_bytes = 0
+
+    def update_rate(self, item: Transfer, count: int) -> None:
+        if urlsplit(item.site).scheme == "file":
+            return
+        now = monotonic()
+        elapsed = now - self.rate_sample_time
+        if elapsed >= 1:
+            self.network_rate = max(0, count - self.rate_sample_bytes) / elapsed
+            self.rate_sample_time = now
+            self.rate_sample_bytes = count
 
     def add(self, item: Transfer) -> int:
         quote(str(item.local))
@@ -357,6 +445,9 @@ class TransferQueue:
 
     def tick(self) -> Transfer | None:
         if self.verifier is not None:
+            item = self.active
+            assert item is not None
+            self.update_rate(item, self.verifier.bytes_received)
             verification = self.verifier.result()
             if verification is None:
                 return None
@@ -364,23 +455,30 @@ class TransferQueue:
             return self.finish(*verification)
 
         if self.process is not None:
+            item = self.active
+            assert item is not None
+            if item.state == "Active":
+                sample = self.process.progress()
+                if sample is not None:
+                    item.bytes_transferred, item.percent = sample
+                self.update_rate(item, item.bytes_transferred or 0)
             result = self.process.result()
             if result is None:
                 return None
             self.process = None
             output, error = result
-            item = self.active
-            assert item is not None
             if error:
                 return self.finish("Failed", error)
             if item.state == "Checking":
                 return self.start_upload(output)
+            item.percent = 100
             if item.verify_sha256:
                 try:
                     self.verifier = FileVerifier(self.client, item)
                 except (OSError, RuntimeError, ValueError) as error:
                     return self.finish("Unverified", f"Could not start SHA-256 verification: {error}")
                 item.state = "Verifying"
+                self.reset_rate()
                 return None
             return self.finish("Done")
 
@@ -391,10 +489,11 @@ class TransferQueue:
             self.running = False
             return None
         self.active = item
+        self.reset_rate()
         item.state = "Checking" if item.upload else "Active"
         try:
             command = LIST_DIRECTORY if item.upload else item.command
-            self.process = self.client.run(item.site, item.directory, command)
+            self.process = self.client.run(item.site, item.directory, command, monitor=not item.upload)
         except (OSError, ValueError) as error:
             return self.finish("Failed", str(error))
         return None
@@ -406,8 +505,9 @@ class TransferQueue:
             _, entries = parse_listing(listing)
             if any(entry.name == item.local.name for entry in entries):
                 raise ValueError("A remote entry with that name already exists.")
-            self.process = self.client.run(item.site, item.directory, item.command)
+            self.process = self.client.run(item.site, item.directory, item.command, monitor=True)
             item.state = "Active"
+            self.reset_rate()
         except (OSError, ValueError) as error:
             return self.finish("Failed", str(error))
         return None
@@ -418,6 +518,7 @@ class TransferQueue:
         item.state = state
         item.error = error
         self.active = None
+        self.reset_rate()
         return item
 
     def close(self) -> None:

@@ -39,6 +39,8 @@ Select a file in the local pane to queue an upload, or select one in the server 
 
 The queue is stored in memory for the current session. Transfers handle individual files, and remote browsing uses lftp's line-oriented listing, which requires names without line breaks. Downloads refuse to overwrite existing files. Uploads check for an existing destination before starting. Interrupting an active transfer can leave a partial file.
 
+The queue shows each file's percentage or transferred bytes when lftp has yet to report the file size. The **Net** indicator shows the current queue payload rate, including reads for SHA-256 verification. The shortcut guide wraps to fit the terminal width.
+
 ## Search a directory
 
 Focus the local or server pane, press **/** or **Ctrl+F**, and type in the search box at the bottom of that pane. The listing narrows as you type and matches files and folders in the current directory by any part of their name, regardless of case.

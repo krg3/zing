@@ -104,6 +104,33 @@ HELP = (
 )
 
 
+GUIDE = (
+    "F1 Help", "F2 Connect", "F3/F4 Seg −/+", "Ins Queue", "F5 Rescan",
+    "F6 First", "F7 SHA-256", "F8 Remove", "F9 Run/Pause", "F10 Quit",
+)
+
+
+def guide_rows(width: int) -> list[str]:
+    rows = []
+    line = ""
+    for shortcut in GUIDE:
+        combined = f"{line}  {shortcut}" if line else f" {shortcut}"
+        if line and len(combined) > width:
+            rows.append(line)
+            line = f" {shortcut}"
+        else:
+            line = combined
+    return [*rows, line]
+
+
+def format_bytes(count: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if count < 1024:
+            return f"{count:.0f} {unit}" if unit == "B" else f"{count:.1f} {unit}"
+        count /= 1024
+    return f"{count:.1f} PiB"
+
+
 class Zing:
     def __init__(
         self, screen, executable: str, local_path: Path, site: str | None,
@@ -308,15 +335,15 @@ class Zing:
             )
 
     def move_cursor(self, key) -> None:
-        rows = self.screen.getmaxyx()[0]
+        rows, cols = self.screen.getmaxyx()
         queue_height = self.queue_height(rows)
         if self.focus == 2:
-            page = max(1, queue_height - 2)
+            page = max(1, queue_height - 1)
             cursor, count = self.queue_cursor, len(self.queue.items)
         else:
             pane = self.local if self.focus == 0 else self.remote
             search_row = bool(pane.query or self.search_editing)
-            page = max(1, rows - queue_height - 5 - search_row)
+            page = max(1, rows - queue_height - len(guide_rows(cols - 1)) - 3 - search_row)
             cursor, count = pane.cursor, len(pane.entries)
 
         if key == curses.KEY_HOME:
@@ -434,6 +461,8 @@ class Zing:
                 )
                 if not item.upload:
                     self.details += (f"Maximum download segments  {item.segments}",)
+                if item.bytes_transferred is not None and item.percent != 100:
+                    self.details += (f"Transferred  {format_bytes(item.bytes_transferred)}",)
                 if item.error:
                     self.details += (item.error,)
                 self.dialog = "details"
@@ -494,15 +523,32 @@ class Zing:
         pending = sum(item.state == "Pending" for item in items)
         mode = "Running" if self.queue.running else "Paused"
         verify = "on" if self.verify_sha256 else "off"
-        title = f" Queue · {mode} · {pending} pending · SHA-256 {verify}"
-        self.header(top, 0, width, title, self.focus == 2)
+        rate = f" Net {format_bytes(self.queue.network_rate)}/s "
+        title_width = width - len(rate)
+        title = f" Queue · {mode} · {pending} pending"
+        verification = f" · SHA-256 {verify}"
+        if len(title + verification) < title_width:
+            title += verification
+        self.header(top, 0, width, clipped(title, title_width - 1), self.focus == 2)
+        self.write(top, title_width, rate, len(rate), self.accent if self.focus == 2 else curses.A_BOLD)
         visible = height - 1
         self.queue_offset = viewport(self.queue_cursor, self.queue_offset, visible, len(items))
         if not items:
             self.write(top + 1, 0, "  Select a file and press Insert to queue it.", width)
         for index, item in enumerate(items[self.queue_offset:self.queue_offset + visible], self.queue_offset):
             direction = "Upload" if item.upload else "Download"
-            label = f"  {item.state:<10} {direction:<8} {item.local.name}"
+            if item.percent is not None:
+                progress = f"{item.percent}%"
+            elif item.bytes_transferred is not None:
+                progress = format_bytes(item.bytes_transferred)
+            else:
+                progress = ""
+            if width >= 68 and item.percent is not None:
+                filled = item.percent * 8 // 100
+                bar = "█" * filled + "░" * (8 - filled)
+                progress = f"{bar} {progress:>4}"
+            progress_width = 13 if width >= 68 else 8
+            label = f"  {item.state:<10} {direction:<8} {progress:<{progress_width}} {item.local.name}"
             style = self.accent if self.focus == 2 and index == self.queue_cursor else 0
             self.write(top + index - self.queue_offset + 1, 0, label, width, style)
 
@@ -549,8 +595,10 @@ class Zing:
             return
 
         self.write(0, 0, f" ZING   / Search   Download segments: {self.segments}", cols, curses.A_BOLD)
+        keys = guide_rows(cols - 1)
+        status_row = rows - len(keys) - 1
         queue_height = self.queue_height(rows)
-        queue_top = rows - queue_height - 3
+        queue_top = status_row - queue_height
         split = cols // 2
         screen.vline(1, split, curses.ACS_VLINE, queue_top - 1)
         remote_title = self.remote_location or "F2 to connect"
@@ -558,18 +606,8 @@ class Zing:
         self.draw_pane(self.remote, split + 1, cols - split - 1, queue_top - 2,
                        f" Server  {remote_title}", self.focus == 1)
         self.draw_queue(queue_top, queue_height, cols)
-        self.write(rows - 3, 0, f" {self.status}", cols, curses.A_DIM)
-        if cols >= 60:
-            keys = (
-                " F1 Help  F2 Connect  F3/F4 Seg −/+  Ins Queue  F5 Rescan",
-                " F6 First  F7 SHA-256  F8 Remove  F9 Run/Pause  F10 Quit",
-            )
-        else:
-            keys = (
-                " F1 Help  F2 Connect  F3/F4 Seg −/+  Ins Queue",
-                " F5 Rescan  F8 Remove  F9 Run/Pause  F10 Quit",
-            )
-        for row, legend in enumerate(keys, rows - 2):
+        self.write(status_row, 0, f" {self.status}", cols, curses.A_DIM)
+        for row, legend in enumerate(keys, status_row + 1):
             self.write(row, 0, legend, cols - 1)
         if self.dialog:
             self.draw_dialog(rows, cols)
